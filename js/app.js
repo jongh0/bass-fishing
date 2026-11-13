@@ -622,16 +622,19 @@ async function loadWeatherForSpot(spotId, autoSyncSimulator = true) {
       applyLiveWeatherToSimulator(false);
     }
   } catch (err) {
-    statusEl.textContent = "GPS 권한 확인 필요 → 충남 아산호 기준으로 표시 중";
     const fallback = defaultSpot;
     try {
       const w = await WeatherEngine.fetchLiveWeather(fallback.lat, fallback.lon, "충남 아산호", fallback.equipNo);
       renderWeatherBanner(w);
       renderRawrisWidget(w.waterLevel);
+      if (spotId === "gps") {
+        statusEl.textContent = `GPS 권한 확인 필요 → ${w.locationName} (${w.sourceLabel || "기상청"}) 기준 표시 중`;
+      }
       if (autoSyncSimulator) {
         applyLiveWeatherToSimulator(false);
       }
     } catch (innerErr) {
+      statusEl.textContent = "GPS 권한 확인 필요 → 충남 아산호 기준으로 표시 중";
       const fallbackWl = await WeatherEngine.fetchWaterLevelData(fallback.equipNo);
       if (fallbackWl) renderRawrisWidget(fallbackWl);
     }
@@ -753,7 +756,8 @@ function renderRawrisWidget(wl, fallbackSpotName = "선택한 필드", distanceN
 function renderWeatherBanner(w) {
   const wl = w.waterLevel;
   const wlStatusText = wl ? ` · 수위계측(${wl.equipName} ${wl.nowDate})` : "";
-  document.getElementById("liveStatusText").textContent = `${w.locationName} (${w.updatedAt} 기상청${wlStatusText})`;
+  const srcLabel = w.sourceLabel || "기상청";
+  document.getElementById("liveStatusText").textContent = `${w.locationName} (${w.updatedAt} ${srcLabel}${wlStatusText})`;
 
   document.getElementById("mAirTemp").textContent = `${w.airTemp}°C`;
   document.getElementById("mAirSub").textContent = `체감 ${w.apparentTemp}°C · ${w.weatherIcon} ${w.weatherText}`;

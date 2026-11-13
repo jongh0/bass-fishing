@@ -83,6 +83,23 @@ const WeatherEngine = {
     return Math.max(4, Math.min(30, estimated));
   },
 
+  // 월별 한국 평균 일출/일몰 시각 (시 단위 소수)
+  getMonthlySunHours(date = new Date()) {
+    const m = date.getMonth() + 1;
+    const monthlySun = {
+      1: [7.7, 17.6], 2: [7.3, 18.2], 3: [6.7, 18.7], 4: [6.0, 19.1],
+      5: [5.4, 19.6], 6: [5.2, 19.9], 7: [5.4, 19.8], 8: [5.8, 19.3],
+      9: [6.2, 18.6], 10: [6.6, 17.9], 11: [7.1, 17.4], 12: [7.6, 17.3]
+    };
+    return monthlySun[m] || [6.3, 18.2];
+  },
+
+  formatHourDecimal(h) {
+    const hh = Math.floor(h) % 24;
+    const mm = Math.round((h - Math.floor(h)) * 60) % 60;
+    return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+  },
+
   // 현재 시각과 일출/일몰 시각을 비교하여 출조 시간대(dawn_dusk / midday / night) 판별
   // - 새벽 피딩(dawn_dusk): 일출 1시간 전 ~ 일출 후 2시간
   // - 한낮(midday): 일출 후 2시간 ~ 일몰 1시간 30분 전
@@ -90,15 +107,7 @@ const WeatherEngine = {
   // - 야간(night): 일몰 후 1시간 ~ 익일 일출 1시간 전
   determineTimeOfDay(nowDate = new Date(), sunriseStr = null, sunsetStr = null) {
     const hour = nowDate.getHours() + nowDate.getMinutes() / 60;
-    const m = nowDate.getMonth() + 1;
-
-    // API 응답 전에도 계절별 한국 일출/일몰 평균 시각을 기본값으로 사용
-    const monthlySun = {
-      1: [7.7, 17.6], 2: [7.3, 18.2], 3: [6.7, 18.7], 4: [6.0, 19.1],
-      5: [5.4, 19.6], 6: [5.2, 19.9], 7: [5.4, 19.8], 8: [5.8, 19.3],
-      9: [6.2, 18.6], 10: [6.6, 17.9], 11: [7.1, 17.4], 12: [7.6, 17.3]
-    };
-    let [srHour, ssHour] = monthlySun[m] || [6.3, 18.2];
+    let [srHour, ssHour] = this.getMonthlySunHours(nowDate);
 
     const parseIsoHour = (str) => {
       if (!str || typeof str !== "string") return null;
@@ -454,69 +463,206 @@ const WeatherEngine = {
     }
   },
 
+  async fetchWithTimeout(url, timeoutMs = 5500) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      return await fetch(url, { signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  },
+
+  // Open-Meteo 장애/타임아웃 시 백업 기상 API (wttr.in)
+  async fetchBackupWttrWeather(lat, lon) {
+    const url = `https://wttr.in/${lat},${lon}?format=j1`;
+    const res = await this.fetchWithTimeout(url, 4500);
+    if (!res.ok) throw new Error("wttr.in failed");
+    const json = await res.json();
+    const cur = json?.current_condition?.[0];
+    if (!cur) throw new Error("wttr.in empty");
+
+    const astro = json?.weather?.[0]?.astronomy?.[0];
+    const parseAmPm = (str) => {
+      if (!str) return null;
+      const m = str.match(/(\d{1,2}):(\d{2})\s*(AM|PM)/i);
+      if (!m) return null;
+      let hh = parseInt(m[1], 10);
+      const mm = m[2];
+      const ap = m[3].toUpperCase();
+      if (ap === "PM" && hh < 12) hh += 12;
+      if (ap === "AM" && hh === 12) hh = 0;
+      return `${String(hh).padStart(2, "0")}:${mm}`;
+    };
+
+    const dirMap = {
+      N: "북풍", NNE: "북동풍", NE: "북동풍", ENE: "북동풍",
+      E: "동풍", ESE: "남동풍", SE: "남동풍", SSE: "남동풍",
+      S: "남풍", SSW: "남서풍", SW: "남서풍", WSW: "남서풍",
+      W: "서풍", WNW: "북서풍", NW: "북서풍", NNW: "북서풍"
+    };
+
+    const wttrCode = parseInt(cur.weatherCode || "113", 10);
+    let wmoCode = 1;
+    if (wttrCode === 113) wmoCode = 0;
+    else if (wttrCode === 116) wmoCode = 2;
+    else if (wttrCode === 119 || wttrCode === 122) wmoCode = 3;
+    else if (wttrCode === 143 || wttrCode === 248 || wttrCode === 260) wmoCode = 45;
+    else if (wttrCode >= 176 && wttrCode <= 314) wmoCode = 61;
+    else if (wttrCode >= 386) wmoCode = 95;
+
+    return {
+      airTemp: parseFloat(cur.temp_C || 15),
+      apparentTemp: parseFloat(cur.FeelsLikeC || cur.temp_C || 15),
+      windSpeedMs: Math.round((parseFloat(cur.windspeedKmph || 5) / 3.6) * 10) / 10,
+      windDir: dirMap[cur.winddir16Point] || "북서풍",
+      pressure: parseFloat(cur.pressure || 1013),
+      pressureDiff3h: 0,
+      tempDiff24h: 0,
+      precipitation: parseFloat(cur.precipMM || 0),
+      precip72h: parseFloat(cur.precipMM || 0),
+      weatherCode: wmoCode,
+      sunriseStr: parseAmPm(astro?.sunrise),
+      sunsetStr: parseAmPm(astro?.sunset),
+      sourceLabel: "백업기상"
+    };
+  },
+
+  // 모든 외부 기상 API 실패 시 한국 월별/시간대별 표준 추정치로 폴백 (빈 값 방지)
+  buildSeasonalFallbackMetrics(now = new Date()) {
+    const m = now.getMonth() + 1;
+    const h = now.getHours();
+    const monthlyAirAvg = {
+      1: -1, 2: 2, 3: 7, 4: 13, 5: 18, 6: 22,
+      7: 26, 8: 27, 9: 22, 10: 15, 11: 8, 12: 2
+    };
+    const dailyAvg = monthlyAirAvg[m] ?? 15;
+    // 일교차(새벽 -4°C, 한낮 +4°C) 반영
+    const diurnalOffset = Math.round(Math.sin(((h - 9) / 24) * Math.PI * 2) * 4 * 10) / 10;
+    const airTemp = Math.round((dailyAvg + diurnalOffset) * 10) / 10;
+    const [srH, ssH] = this.getMonthlySunHours(now);
+
+    return {
+      airTemp,
+      apparentTemp: airTemp,
+      windSpeedMs: 1.8,
+      windDir: "남서풍",
+      pressure: 1015,
+      pressureDiff3h: 0,
+      tempDiff24h: 0,
+      precipitation: 0,
+      precip72h: 0,
+      weatherCode: 1,
+      sunriseStr: this.formatHourDecimal(srH),
+      sunsetStr: this.formatHourDecimal(ssH),
+      sourceLabel: "계절추정(기상서버 지연)"
+    };
+  },
+
   // Open-Meteo 실시간 날씨·기압·일출일몰·최근 3일 강수량 API + 농어촌공사(RAWRIS) 실시간 수위 통합 조회
   async fetchLiveWeather(lat, lon, customSpotName = null, equipNo = null) {
     const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,apparent_temperature,precipitation,weather_code,surface_pressure,wind_speed_10m,wind_direction_10m&hourly=surface_pressure,temperature_2m&daily=sunrise,sunset,precipitation_sum&timezone=Asia%2FSeoul&past_days=3&forecast_days=1`;
 
-    const [res, waterLevel] = await Promise.all([
-      fetch(url),
+    const [weatherOutcome, waterLevel] = await Promise.all([
+      this.fetchWithTimeout(url, 5500)
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return await res.json();
+        })
+        .catch(() => null),
       this.fetchWaterLevelData(equipNo)
     ]);
-    if (!res.ok) throw new Error("날씨 데이터를 불러오지 못했습니다.");
-    const data = await res.json();
-
-    const cur = data.current;
-    const airTemp = Math.round(cur.temperature_2m * 10) / 10;
-    const apparentTemp = Math.round(cur.apparent_temperature * 10) / 10;
-    const windSpeedMs = Math.round((cur.wind_speed_10m / 3.6) * 10) / 10;
-    const windDir = this.getWindDirText(cur.wind_direction_10m);
-    const pressure = cur.surface_pressure;
-
-    // past_days=3, forecast_days=1 이므로 마지막 24개 슬롯이 오늘 0~23시
-    const hp = data.hourly?.surface_pressure;
-    const ht = data.hourly?.temperature_2m;
-    const totalHours = hp ? hp.length : 96;
-    const todayBaseIdx = Math.max(24, totalHours - 24);
-    const nowHourIndex = todayBaseIdx + new Date().getHours();
-    let pressureDiff3h = 0;
-    let tempDiff24h = 0;
-    if (hp && hp[nowHourIndex] != null && hp[nowHourIndex - 3] != null) {
-      pressureDiff3h = Math.round((hp[nowHourIndex] - hp[nowHourIndex - 3]) * 10) / 10;
-    }
-    // 전일 동시간 대비 기온 변화 (한파·냉각전선 / 급격한 온난화 판별)
-    if (ht && ht[nowHourIndex] != null && ht[nowHourIndex - 24] != null) {
-      tempDiff24h = Math.round((ht[nowHourIndex] - ht[nowHourIndex - 24]) * 10) / 10;
-    }
-
-    // 최근 72시간 누적 강수량 (신규 탁수 유입 freshMud 판별용)
-    const precipArr = data.daily?.precipitation_sum || [];
-    const precip72h = Math.round(precipArr.reduce((acc, v) => acc + (Number(v) || 0), 0) * 10) / 10;
-
-    const srList = data.daily?.sunrise || [];
-    const ssList = data.daily?.sunset || [];
-    const sunriseRaw = srList[srList.length - 1] || srList[0] || null;
-    const sunsetRaw = ssList[ssList.length - 1] || ssList[0] || null;
-    const formatTime = (iso) => {
-      if (!iso) return "--:--";
-      const d = new Date(iso);
-      return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-    };
 
     const now = new Date();
+    let parsed = null;
+
+    if (weatherOutcome && weatherOutcome.current) {
+      const cur = weatherOutcome.current;
+      const hp = weatherOutcome.hourly?.surface_pressure;
+      const ht = weatherOutcome.hourly?.temperature_2m;
+      const totalHours = hp ? hp.length : 96;
+      const todayBaseIdx = Math.max(24, totalHours - 24);
+      const nowHourIndex = todayBaseIdx + now.getHours();
+      let pressureDiff3h = 0;
+      let tempDiff24h = 0;
+      if (hp && hp[nowHourIndex] != null && hp[nowHourIndex - 3] != null) {
+        pressureDiff3h = Math.round((hp[nowHourIndex] - hp[nowHourIndex - 3]) * 10) / 10;
+      }
+      if (ht && ht[nowHourIndex] != null && ht[nowHourIndex - 24] != null) {
+        tempDiff24h = Math.round((ht[nowHourIndex] - ht[nowHourIndex - 24]) * 10) / 10;
+      }
+      const precipArr = weatherOutcome.daily?.precipitation_sum || [];
+      const precip72h = Math.round(precipArr.reduce((acc, v) => acc + (Number(v) || 0), 0) * 10) / 10;
+      const srList = weatherOutcome.daily?.sunrise || [];
+      const ssList = weatherOutcome.daily?.sunset || [];
+      const sunriseRaw = srList[srList.length - 1] || srList[0] || null;
+      const sunsetRaw = ssList[ssList.length - 1] || ssList[0] || null;
+      const formatIsoTime = (iso) => {
+        if (!iso) return null;
+        const d = new Date(iso);
+        return isNaN(d.getTime()) ? null : `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+      };
+
+      parsed = {
+        airTemp: Math.round(cur.temperature_2m * 10) / 10,
+        apparentTemp: Math.round(cur.apparent_temperature * 10) / 10,
+        windSpeedMs: Math.round((cur.wind_speed_10m / 3.6) * 10) / 10,
+        windDir: this.getWindDirText(cur.wind_direction_10m),
+        pressure: cur.surface_pressure,
+        pressureDiff3h,
+        tempDiff24h,
+        precipitation: cur.precipitation,
+        precip72h,
+        weatherCode: cur.weather_code,
+        sunriseStr: formatIsoTime(sunriseRaw),
+        sunsetStr: formatIsoTime(sunsetRaw),
+        sourceLabel: "기상청"
+      };
+    } else {
+      // 2차: wttr.in 백업 기상 API 시도 -> 3차: 최근 캐시 -> 4차: 계절 표준 추정치
+      try {
+        parsed = await this.fetchBackupWttrWeather(lat, lon);
+      } catch (e) {
+        try {
+          const cachedRaw = localStorage.getItem("bass_weather_cache_v1");
+          if (cachedRaw) {
+            const cached = JSON.parse(cachedRaw);
+            if (cached && Date.now() - cached.savedAt < 6 * 3600 * 1000) {
+              parsed = { ...cached.metrics, sourceLabel: "최근기상 캐시" };
+            }
+          }
+        } catch (_) { /* ignore */ }
+      }
+      if (!parsed) {
+        parsed = this.buildSeasonalFallbackMetrics(now);
+      }
+    }
+
+    // 실측/백업 기상 수신 성공 시 캐시 저장
+    if (parsed.sourceLabel === "기상청" || parsed.sourceLabel === "백업기상") {
+      try {
+        localStorage.setItem("bass_weather_cache_v1", JSON.stringify({ savedAt: Date.now(), metrics: parsed }));
+      } catch (_) { /* ignore */ }
+    }
+
+    const [srH, ssH] = this.getMonthlySunHours(now);
+    const sunrise = parsed.sunriseStr || this.formatHourDecimal(srH);
+    const sunset = parsed.sunsetStr || this.formatHourDecimal(ssH);
+
     const season = this.getSeasonFromDate(now);
-    const estimatedWaterTemp = this.estimateWaterTemp(airTemp, now);
-    const timeOfDay = this.determineTimeOfDay(now, sunriseRaw, sunsetRaw);
-    const windState = this.determineWindState(windSpeedMs);
-    const weatherDesc = this.getWeatherDesc(cur.weather_code);
+    const estimatedWaterTemp = this.estimateWaterTemp(parsed.airTemp, now);
+    const timeOfDay = this.determineTimeOfDay(now, sunrise, sunset);
+    const windState = this.determineWindState(parsed.windSpeedMs);
+    const weatherDesc = this.getWeatherDesc(parsed.weatherCode);
     const moon = this.getMoonPhase(now);
 
     const locationName = customSpotName || (await this.fetchLocationName(lat, lon));
 
     const biteAnalysis = this.analyzeBiteIndex({
-      pressure,
-      pressureDiff3h,
-      weatherCode: cur.weather_code,
-      windSpeedMs,
+      pressure: parsed.pressure,
+      pressureDiff3h: parsed.pressureDiff3h,
+      weatherCode: parsed.weatherCode,
+      windSpeedMs: parsed.windSpeedMs,
       waterTemp: estimatedWaterTemp,
       timeOfDay,
       moonBonus: moon.bonus,
@@ -527,24 +673,25 @@ const WeatherEngine = {
       lat,
       lon,
       locationName,
+      sourceLabel: parsed.sourceLabel,
       updatedAt: `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`,
-      airTemp,
-      apparentTemp,
+      airTemp: parsed.airTemp,
+      apparentTemp: parsed.apparentTemp,
       estimatedWaterTemp,
-      windSpeedMs,
-      windDir,
+      windSpeedMs: parsed.windSpeedMs,
+      windDir: parsed.windDir,
       windState,
-      pressure: Math.round(pressure * 10) / 10,
-      pressureDiff3h,
-      tempDiff24h,
+      pressure: Math.round(parsed.pressure * 10) / 10,
+      pressureDiff3h: parsed.pressureDiff3h,
+      tempDiff24h: parsed.tempDiff24h,
       cloudFactor: weatherDesc.cloudFactor,
-      weatherCode: cur.weather_code,
+      weatherCode: parsed.weatherCode,
       weatherText: weatherDesc.text,
       weatherIcon: weatherDesc.icon,
-      precipitation: cur.precipitation,
-      precip72h,
-      sunrise: formatTime(sunriseRaw),
-      sunset: formatTime(sunsetRaw),
+      precipitation: parsed.precipitation,
+      precip72h: parsed.precip72h,
+      sunrise,
+      sunset,
       season,
       timeOfDay,
       moon,
