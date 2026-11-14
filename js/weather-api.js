@@ -3,6 +3,47 @@
 const WeatherEngine = {
   currentData: null,
   waterLevelsCache: null,
+  kmaProxyUrl: "https://bass-kma-proxy.jongh0.workers.dev", // Cloudflare Worker 기상청 실시간 프록시
+
+  getConfiguredKmaProxyUrl() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const fromQuery = params.get("kma_proxy");
+      if (fromQuery && /^https?:\/\//i.test(fromQuery)) {
+        localStorage.setItem("bass_kma_proxy_url", fromQuery.replace(/\/+$/, ""));
+      }
+      const fromStorage = localStorage.getItem("bass_kma_proxy_url");
+      return (this.kmaProxyUrl || fromStorage || "").replace(/\/+$/, "");
+    } catch (_) {
+      return (this.kmaProxyUrl || "").replace(/\/+$/, "");
+    }
+  },
+
+  async fetchKmaProxyWeather(lat, lon) {
+    const baseUrl = this.getConfiguredKmaProxyUrl();
+    if (!baseUrl) return null;
+
+    const res = await this.fetchWithTimeout(`${baseUrl}?lat=${lat}&lon=${lon}`, 5500);
+    if (!res.ok) throw new Error(`KMA proxy HTTP ${res.status}`);
+    const data = await res.json();
+    if (!data || !data.ok) throw new Error(data?.error || "KMA proxy invalid response");
+
+    return {
+      airTemp: data.airTemp,
+      apparentTemp: data.apparentTemp,
+      windSpeedMs: data.windSpeedMs,
+      windDir: this.getWindDirText(data.windDirDeg ?? 225),
+      pressure: data.pressure,
+      pressureDiff3h: data.pressureDiff3h ?? 0,
+      tempDiff24h: data.tempDiff24h ?? 0,
+      precipitation: data.precipitation ?? 0,
+      precip72h: data.precip72h ?? 0,
+      weatherCode: data.weatherCode ?? 1,
+      sunriseStr: null,
+      sunsetStr: null,
+      sourceLabel: data.sourceLabel || "기상청"
+    };
+  },
 
   // WMO Weather Code -> 한글 상태 및 아이콘
   getWeatherDesc(code) {
@@ -559,67 +600,73 @@ const WeatherEngine = {
     };
   },
 
-  // Open-Meteo 실시간 날씨·기압·일출일몰·최근 3일 강수량 API + 농어촌공사(RAWRIS) 실시간 수위 통합 조회
+  // 기상청 Cloudflare Worker 프록시(1순위) -> Open-Meteo(2순위) -> wttr.in(3순위) -> 캐시 -> 계절추정 통합 조회
   async fetchLiveWeather(lat, lon, customSpotName = null, equipNo = null) {
-    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,apparent_temperature,precipitation,weather_code,surface_pressure,wind_speed_10m,wind_direction_10m&hourly=surface_pressure,temperature_2m&daily=sunrise,sunset,precipitation_sum&timezone=Asia%2FSeoul&past_days=3&forecast_days=1`;
+    const openMeteoUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,apparent_temperature,precipitation,weather_code,surface_pressure,wind_speed_10m,wind_direction_10m&hourly=surface_pressure,temperature_2m&daily=sunrise,sunset,precipitation_sum&timezone=Asia%2FSeoul&past_days=3&forecast_days=1`;
 
-    const [weatherOutcome, waterLevel] = await Promise.all([
-      this.fetchWithTimeout(url, 5500)
-        .then(async (res) => {
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          return await res.json();
-        })
-        .catch(() => null),
+    const [kmaParsed, waterLevel] = await Promise.all([
+      this.fetchKmaProxyWeather(lat, lon).catch(() => null),
       this.fetchWaterLevelData(equipNo)
     ]);
 
     const now = new Date();
-    let parsed = null;
+    let parsed = kmaParsed;
 
-    if (weatherOutcome && weatherOutcome.current) {
-      const cur = weatherOutcome.current;
-      const hp = weatherOutcome.hourly?.surface_pressure;
-      const ht = weatherOutcome.hourly?.temperature_2m;
-      const totalHours = hp ? hp.length : 96;
-      const todayBaseIdx = Math.max(24, totalHours - 24);
-      const nowHourIndex = todayBaseIdx + now.getHours();
-      let pressureDiff3h = 0;
-      let tempDiff24h = 0;
-      if (hp && hp[nowHourIndex] != null && hp[nowHourIndex - 3] != null) {
-        pressureDiff3h = Math.round((hp[nowHourIndex] - hp[nowHourIndex - 3]) * 10) / 10;
-      }
-      if (ht && ht[nowHourIndex] != null && ht[nowHourIndex - 24] != null) {
-        tempDiff24h = Math.round((ht[nowHourIndex] - ht[nowHourIndex - 24]) * 10) / 10;
-      }
-      const precipArr = weatherOutcome.daily?.precipitation_sum || [];
-      const precip72h = Math.round(precipArr.reduce((acc, v) => acc + (Number(v) || 0), 0) * 10) / 10;
-      const srList = weatherOutcome.daily?.sunrise || [];
-      const ssList = weatherOutcome.daily?.sunset || [];
-      const sunriseRaw = srList[srList.length - 1] || srList[0] || null;
-      const sunsetRaw = ssList[ssList.length - 1] || ssList[0] || null;
-      const formatIsoTime = (iso) => {
-        if (!iso) return null;
-        const d = new Date(iso);
-        return isNaN(d.getTime()) ? null : `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-      };
+    if (!parsed) {
+      const weatherOutcome = await this.fetchWithTimeout(openMeteoUrl, 5500)
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return await res.json();
+        })
+        .catch(() => null);
 
-      parsed = {
-        airTemp: Math.round(cur.temperature_2m * 10) / 10,
-        apparentTemp: Math.round(cur.apparent_temperature * 10) / 10,
-        windSpeedMs: Math.round((cur.wind_speed_10m / 3.6) * 10) / 10,
-        windDir: this.getWindDirText(cur.wind_direction_10m),
-        pressure: cur.surface_pressure,
-        pressureDiff3h,
-        tempDiff24h,
-        precipitation: cur.precipitation,
-        precip72h,
-        weatherCode: cur.weather_code,
-        sunriseStr: formatIsoTime(sunriseRaw),
-        sunsetStr: formatIsoTime(sunsetRaw),
-        sourceLabel: "기상청"
-      };
-    } else {
-      // 2차: wttr.in 백업 기상 API 시도 -> 3차: 최근 캐시 -> 4차: 계절 표준 추정치
+      if (weatherOutcome && weatherOutcome.current) {
+        const cur = weatherOutcome.current;
+        const hp = weatherOutcome.hourly?.surface_pressure;
+        const ht = weatherOutcome.hourly?.temperature_2m;
+        const totalHours = hp ? hp.length : 96;
+        const todayBaseIdx = Math.max(24, totalHours - 24);
+        const nowHourIndex = todayBaseIdx + now.getHours();
+        let pressureDiff3h = 0;
+        let tempDiff24h = 0;
+        if (hp && hp[nowHourIndex] != null && hp[nowHourIndex - 3] != null) {
+          pressureDiff3h = Math.round((hp[nowHourIndex] - hp[nowHourIndex - 3]) * 10) / 10;
+        }
+        if (ht && ht[nowHourIndex] != null && ht[nowHourIndex - 24] != null) {
+          tempDiff24h = Math.round((ht[nowHourIndex] - ht[nowHourIndex - 24]) * 10) / 10;
+        }
+        const precipArr = weatherOutcome.daily?.precipitation_sum || [];
+        const precip72h = Math.round(precipArr.reduce((acc, v) => acc + (Number(v) || 0), 0) * 10) / 10;
+        const srList = weatherOutcome.daily?.sunrise || [];
+        const ssList = weatherOutcome.daily?.sunset || [];
+        const sunriseRaw = srList[srList.length - 1] || srList[0] || null;
+        const sunsetRaw = ssList[ssList.length - 1] || ssList[0] || null;
+        const formatIsoTime = (iso) => {
+          if (!iso) return null;
+          const d = new Date(iso);
+          return isNaN(d.getTime()) ? null : `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+        };
+
+        parsed = {
+          airTemp: Math.round(cur.temperature_2m * 10) / 10,
+          apparentTemp: Math.round(cur.apparent_temperature * 10) / 10,
+          windSpeedMs: Math.round((cur.wind_speed_10m / 3.6) * 10) / 10,
+          windDir: this.getWindDirText(cur.wind_direction_10m),
+          pressure: cur.surface_pressure,
+          pressureDiff3h,
+          tempDiff24h,
+          precipitation: cur.precipitation,
+          precip72h,
+          weatherCode: cur.weather_code,
+          sunriseStr: formatIsoTime(sunriseRaw),
+          sunsetStr: formatIsoTime(sunsetRaw),
+          sourceLabel: "기상청"
+        };
+      }
+    }
+
+    if (!parsed) {
+      // 3차: wttr.in 백업 기상 API 시도 -> 4차: 최근 캐시 -> 5차: 계절 표준 추정치
       try {
         parsed = await this.fetchBackupWttrWeather(lat, lon);
       } catch (e) {
@@ -639,7 +686,7 @@ const WeatherEngine = {
     }
 
     // 실측/백업 기상 수신 성공 시 캐시 저장
-    if (parsed.sourceLabel === "기상청" || parsed.sourceLabel === "백업기상") {
+    if (parsed.sourceLabel.startsWith("기상청") || parsed.sourceLabel === "백업기상") {
       try {
         localStorage.setItem("bass_weather_cache_v1", JSON.stringify({ savedAt: Date.now(), metrics: parsed }));
       } catch (_) { /* ignore */ }

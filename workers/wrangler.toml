@@ -1,0 +1,3 @@
+name = "bass-kma-proxy"
+main = "kma-proxy.js"
+compatibility_date = "2026-11-01"
