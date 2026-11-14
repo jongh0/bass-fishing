@@ -32,12 +32,20 @@ const WeatherEngine = {
       airTemp: data.airTemp,
       apparentTemp: data.apparentTemp,
       windSpeedMs: data.windSpeedMs,
+      gustSpeedMs: data.gustSpeedMs ?? null,
       windDir: this.getWindDirText(data.windDirDeg ?? 225),
+      windDirDeg: data.windDirDeg ?? 225,
       pressure: data.pressure,
       pressureDiff3h: data.pressureDiff3h ?? 0,
       tempDiff24h: data.tempDiff24h ?? 0,
+      avgTemp72h: data.avgTemp72h ?? null,
+      diurnalRange24h: data.diurnalRange24h ?? null,
       precipitation: data.precipitation ?? 0,
       precip72h: data.precip72h ?? 0,
+      maxHourlyPrecip72h: data.maxHourlyPrecip72h ?? 0,
+      normalTemp: data.normalTemp ?? null,
+      normalDiff: data.normalDiff ?? null,
+      warnings: Array.isArray(data.warnings) ? data.warnings : [],
       weatherCode: data.weatherCode ?? 1,
       sunriseStr: null,
       sunsetStr: null,
@@ -112,16 +120,93 @@ const WeatherEngine = {
     return "winter";
   },
 
-  // 기온 + 계절별 수체 열용량 보정으로 현실적인 추정 수온(Water Temp) 산출
-  estimateWaterTemp(airTemp, date = new Date()) {
+  // 기온(72시간 평균 우선) + 계절별 수체 열용량 보정으로 현실적인 추정 수온(Water Temp) 산출
+  estimateWaterTemp(airTemp, date = new Date(), avgTemp72h = null) {
     const m = date.getMonth() + 1;
     const monthlyBaseWater = {
       1: 5, 2: 6, 3: 10, 4: 15, 5: 20, 6: 24,
       7: 27, 8: 28, 9: 24, 10: 18, 11: 12, 12: 7
     };
     const base = monthlyBaseWater[m] || 16;
-    const estimated = Math.round(base * 0.55 + airTemp * 0.45);
+    const estimated =
+      avgTemp72h != null
+        ? Math.round(base * 0.45 + avgTemp72h * 0.35 + airTemp * 0.20)
+        : Math.round(base * 0.55 + airTemp * 0.45);
     return Math.max(4, Math.min(30, estimated));
+  },
+
+  // 워킹(연안) 배스 낚시 전용 기상 인사이트 생성 (바람맞이 연안 · 72h 추세/턴오버 · 평년 편차 · 특보)
+  buildShoreWeatherInsights(w) {
+    const insights = [];
+    const windSpeed = w.windSpeedMs ?? 0;
+    const gust = w.gustSpeedMs;
+    const deg = w.windDirDeg;
+
+    if (windSpeed >= 2.0 && deg != null) {
+      const targetDir = this.getWindDirText((deg + 180) % 360).replace("풍", "쪽");
+      const leewardDir = this.getWindDirText(deg).replace("풍", "쪽");
+      const gustNote =
+        gust != null && gust >= 7.0
+          ? ` 순간돌풍(${gust}m/s)이 강하므로 캐스팅 비거리와 라인 슬랙 관리를 위해 메탈바이브·프리리그·무거운 스피너베이트가 유리합니다.`
+          : "";
+      insights.push({
+        title: `🧭 워킹 연안 바람 공략 (${w.windDir} ${windSpeed}m/s)`,
+        badge: gust != null && gust >= 7.0 ? `돌풍 ${gust}m/s` : "연안 포지셔닝",
+        color: "#38bdf8",
+        desc: `바람이 불어 닿는 <strong>${targetDir} 연안(바람맞이)</strong>에 플랑크톤과 베이트피시가 몰립니다. 무빙 루어로 먼저 탐색하고, 입질이 예민하거나 맞바람 캐스팅이 버거우면 <strong>${leewardDir} 연안(바람 등진 곳)</strong>에서 피네스 채비로 전환하세요.${gustNote}`
+      });
+    } else if (gust != null && gust >= 7.0) {
+      insights.push({
+        title: `💨 순간돌풍 주의 (${gust}m/s)`,
+        badge: "캐스팅 유의",
+        color: "#f59e0b",
+        desc: "평균 풍속 대비 순간 돌풍이 강합니다. 라이트 라인의 원줄이 바람에 날려 바텀 감도가 떨어질 수 있으니 싱커 무게를 한 단계 올리세요."
+      });
+    }
+
+    const m = new Date().getMonth() + 1;
+    const range24 = w.diurnalRange24h;
+    const diff24 = w.tempDiff24h ?? 0;
+    const maxRain = w.maxHourlyPrecip72h ?? 0;
+    const rain72 = w.precip72h ?? 0;
+
+    if ((m >= 9 && m <= 12) && ((range24 != null && range24 >= 12) || diff24 <= -5)) {
+      insights.push({
+        title: "🌡️ 급냉 · 턴오버 경보 (72시간 기온 추세)",
+        badge: range24 != null ? `일교차 ${range24}°C` : `24h ${diff24}°C`,
+        color: "#f59e0b",
+        desc: "큰 일교차와 밤사이 급격한 냉각으로 수면 물이 가라앉는 턴오버 가능성이 큽니다. 탁하고 반응이 없으면 새물 유입구(인렛)나 맑은 깊은 수심 브레이크라인을 느리게 공략하세요."
+      });
+    } else if (maxRain >= 10) {
+      insights.push({
+        title: "🌧️ 집중호우 이후 흙탕물/냉수 주의",
+        badge: `최대 시우량 ${maxRain}mm`,
+        color: "#f59e0b",
+        desc: `최근 72시간 내 강한 비(${rain72}mm)가 지나갔습니다. 급격한 탁수와 냉수 유입 직후에는 연안 장애물(수몰나무·돌바닥) 바로 옆에 바짝 붙은 배스를 진한 컬러(블랙/블루)로 노리세요.`
+      });
+    } else if (rain72 >= 3 && maxRain < 6) {
+      insights.push({
+        title: "💧 가랑비 · 새물 유입 호조건",
+        badge: `72h 누적 ${rain72}mm`,
+        color: "#22c55e",
+        desc: "급격한 수온 저하 없이 적당한 비가 내려 연안 산소량과 먹이 활동이 살아나는 흐름입니다. 인렛 주변과 쉘로우 커버를 적극 공략하세요."
+      });
+    }
+
+    if (w.normalDiff != null && Math.abs(w.normalDiff) >= 2.5) {
+      const warm = w.normalDiff > 0;
+      const sign = warm ? `+${w.normalDiff}` : `${w.normalDiff}`;
+      insights.push({
+        title: `📅 평년 기온 대비 ${sign}°C (${warm ? "포근한 흐름" : "쌀쌀한 흐름"})`,
+        badge: `평년 ${w.normalTemp}°C`,
+        color: warm ? "#4ade80" : "#60a5fa",
+        desc: warm
+          ? "예년 같은 날짜보다 기온이 높아 배스의 활성 수심층이 한 단계 얕게 유지되고 있습니다. 쉘로우~미드 레인지 공략 비중을 높이세요."
+          : "예년보다 기온이 낮아 배스 움직임이 둔해지기 쉽습니다. 해가 뜬 뒤 수온이 오르는 시간대나 깊은 브레이크라인을 천천히 노리세요."
+      });
+    }
+
+    return insights;
   },
 
   // 월별 한국 평균 일출/일몰 시각 (시 단위 소수)
@@ -697,7 +782,7 @@ const WeatherEngine = {
     const sunset = parsed.sunsetStr || this.formatHourDecimal(ssH);
 
     const season = this.getSeasonFromDate(now);
-    const estimatedWaterTemp = this.estimateWaterTemp(parsed.airTemp, now);
+    const estimatedWaterTemp = this.estimateWaterTemp(parsed.airTemp, now, parsed.avgTemp72h ?? null);
     const timeOfDay = this.determineTimeOfDay(now, sunrise, sunset);
     const windState = this.determineWindState(parsed.windSpeedMs);
     const weatherDesc = this.getWeatherDesc(parsed.weatherCode);
@@ -716,6 +801,8 @@ const WeatherEngine = {
       waterLevelBonus: waterLevel ? waterLevel.biteBonus : 0
     });
 
+    const shoreInsights = this.buildShoreWeatherInsights(parsed);
+
     this.currentData = {
       lat,
       lon,
@@ -726,17 +813,26 @@ const WeatherEngine = {
       apparentTemp: parsed.apparentTemp,
       estimatedWaterTemp,
       windSpeedMs: parsed.windSpeedMs,
+      gustSpeedMs: parsed.gustSpeedMs ?? null,
       windDir: parsed.windDir,
+      windDirDeg: parsed.windDirDeg ?? null,
       windState,
       pressure: Math.round(parsed.pressure * 10) / 10,
       pressureDiff3h: parsed.pressureDiff3h,
       tempDiff24h: parsed.tempDiff24h,
+      avgTemp72h: parsed.avgTemp72h ?? null,
+      diurnalRange24h: parsed.diurnalRange24h ?? null,
+      normalTemp: parsed.normalTemp ?? null,
+      normalDiff: parsed.normalDiff ?? null,
+      warnings: parsed.warnings || [],
+      shoreInsights,
       cloudFactor: weatherDesc.cloudFactor,
       weatherCode: parsed.weatherCode,
       weatherText: weatherDesc.text,
       weatherIcon: weatherDesc.icon,
       precipitation: parsed.precipitation,
       precip72h: parsed.precip72h,
+      maxHourlyPrecip72h: parsed.maxHourlyPrecip72h ?? 0,
       sunrise,
       sunset,
       season,

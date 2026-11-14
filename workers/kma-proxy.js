@@ -1,4 +1,8 @@
-// Cloudflare Worker: 기상청 API허브(apihub.kma.go.kr) ASOS 실시간 기상 프록시
+// Cloudflare Worker: 기상청 API허브(apihub.kma.go.kr) 통합 실시간 프록시
+// - AWS(방재기상관측) 1분 실측: 기온, 풍향, 풍속, 순간돌풍, 15분/60분/일 강수
+// - ASOS(종관기상관측) 72시간 추세: 해면기압, 3시간 기압변화, 72시간 평균기온, 일교차, 시간당 최대강수, 구름량
+// - 평년값(sfc_norm1): 당일 평년 평균기온 대비 편차
+// - 기상특보(wrn_now_data): 워킹 출조용 육상 특보(강풍/호우/한파/폭염/태풍 등)
 // 배포 전 Secret 등록 필수: npx wrangler secret put KMA_API_KEY
 
 const ASOS_STATIONS = [
@@ -43,6 +47,8 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type"
 };
 
+let awsStationsCache = { expiresAt: 0, list: [] };
+
 function jsonResponse(body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
     status,
@@ -64,7 +70,7 @@ function haversineKm(lat1, lon1, lat2, lon2) {
   return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-function findNearestStation(lat, lon) {
+function findNearestAsosStation(lat, lon) {
   let best = ASOS_STATIONS[0];
   let minDist = Infinity;
   for (const s of ASOS_STATIONS) {
@@ -77,18 +83,27 @@ function findNearestStation(lat, lon) {
   return { ...best, distKm: Math.round(minDist * 10) / 10 };
 }
 
-function formatKstParam(date) {
+function getKstParts(date) {
   const kst = new Date(date.getTime() + 9 * 3600 * 1000);
-  const y = kst.getUTCFullYear();
-  const m = String(kst.getUTCMonth() + 1).padStart(2, "0");
-  const d = String(kst.getUTCDate()).padStart(2, "0");
-  const hh = String(kst.getUTCHours()).padStart(2, "0");
-  return `${y}${m}${d}${hh}00`;
+  return {
+    y: kst.getUTCFullYear(),
+    m: kst.getUTCMonth() + 1,
+    d: kst.getUTCDate(),
+    hh: kst.getUTCHours(),
+    mm: String(kst.getUTCMonth() + 1).padStart(2, "0"),
+    dd: String(kst.getUTCDate()).padStart(2, "0"),
+    hStr: String(kst.getUTCHours()).padStart(2, "0")
+  };
 }
 
-function parseNum(val) {
+function formatKstParam(date) {
+  const k = getKstParts(date);
+  return `${k.y}${k.mm}${k.dd}${k.hStr}00`;
+}
+
+function parseNum(val, minValid = -9) {
   const n = Number(val);
-  if (!Number.isFinite(n) || n <= -9) return null;
+  if (!Number.isFinite(n) || n <= minValid) return null;
   return n;
 }
 
@@ -137,7 +152,7 @@ function parseKmaAsosText(rawText) {
       ws: parseNum(cols[idx("WS", 3)]),
       pa: parseNum(cols[idx("PA", 7)]),
       ps: parseNum(cols[idx("PS", 8)]),
-      ta: parseNum(cols[idx("TA", 11)]),
+      ta: parseNum(cols[idx("TA", 11)], -50),
       rn: parseNum(cols[idx("RN", 15)]),
       ww: parseNum(cols[idx("WW", 23)]),
       caTot: parseNum(cols[idx("CA_TOT", 24)])
@@ -145,6 +160,148 @@ function parseKmaAsosText(rawText) {
   }
 
   return rows;
+}
+
+async function fetchAwsStations(authKey) {
+  if (Date.now() < awsStationsCache.expiresAt && awsStationsCache.list.length > 0) {
+    return awsStationsCache.list;
+  }
+
+  const url = `https://apihub.kma.go.kr/api/typ01/url/stn_inf.php?inf=AWS&stn=0&help=0&authKey=${encodeURIComponent(authKey)}`;
+  const res = await fetch(url);
+  if (!res.ok) return [];
+
+  const text = new TextDecoder("euc-kr").decode(await res.arrayBuffer());
+  const list = [];
+
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const cols = trimmed.split(/\s+/);
+    if (cols.length < 10) continue;
+    const stn = parseInt(cols[0], 10);
+    const lon = parseFloat(cols[1]);
+    const lat = parseFloat(cols[2]);
+    const name = cols[8];
+    const lawAddr = cols.slice(12).join(" ");
+    if (!Number.isFinite(stn) || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    list.push({ stn, name, lat, lon, lawAddr });
+  }
+
+  if (list.length > 0) {
+    awsStationsCache = { expiresAt: Date.now() + 24 * 3600 * 1000, list };
+  }
+  return list;
+}
+
+async function fetchNearestValidAws(lat, lon, authKey) {
+  const [stations, minRes] = await Promise.all([
+    fetchAwsStations(authKey),
+    fetch(`https://apihub.kma.go.kr/api/typ01/cgi-bin/url/nph-aws2_min?stn=0&disp=1&help=0&authKey=${encodeURIComponent(authKey)}`)
+  ]);
+  if (!stations.length || !minRes.ok) return null;
+
+  const minText = await minRes.text();
+  const obsByStn = new Map();
+  for (const line of minText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const c = trimmed.split(",");
+    if (c.length < 18) continue;
+    const stn = parseInt(c[1], 10);
+    const ta = parseNum(c[8], -49);
+    if (!Number.isFinite(stn) || ta == null) continue;
+    obsByStn.set(stn, {
+      observedAt: c[0],
+      wd: parseNum(c[6], -49) ?? parseNum(c[2], -49),
+      ws: parseNum(c[7], -49) ?? parseNum(c[3], -49),
+      wss: parseNum(c[5], -49),
+      ta,
+      precip15m: parseNum(c[10], -49) ?? 0,
+      precip60m: parseNum(c[11], -49) ?? 0,
+      precipDay: parseNum(c[13], -49) ?? 0
+    });
+  }
+
+  const ranked = stations
+    .filter((s) => obsByStn.has(s.stn))
+    .map((s) => ({ ...s, distKm: Math.round(haversineKm(lat, lon, s.lat, s.lon) * 10) / 10 }))
+    .sort((a, b) => a.distKm - b.distKm);
+
+  if (!ranked.length) return null;
+  const best = ranked[0];
+  return { station: best, obs: obsByStn.get(best.stn) };
+}
+
+async function fetchDailyNormalTemp(stn, kstDate, authKey) {
+  const url = `https://apihub.kma.go.kr/api/typ01/url/sfc_norm1.php?tmst=2021&norm=D&stn=${stn}&MM1=${kstDate.m}&DD1=${kstDate.d}&MM2=${kstDate.m}&DD2=${kstDate.d}&help=0&authKey=${encodeURIComponent(authKey)}`;
+  const res = await fetch(url);
+  if (!res.ok) return null;
+  const text = new TextDecoder("euc-kr").decode(await res.arrayBuffer());
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const cols = trimmed.split(",");
+    if (cols.length < 7) continue;
+    const ta = parseFloat(cols[4]);
+    if (Number.isFinite(ta)) {
+      return Math.round(ta * 10) / 10;
+    }
+  }
+  return null;
+}
+
+function extractRegionTokens(lawAddr, stationName) {
+  const tokens = new Set();
+  if (stationName) tokens.add(stationName.replace(/\(.*\)/g, "").trim());
+  if (lawAddr) {
+    const parts = lawAddr.split(/\s+/).slice(0, 2);
+    for (const p of parts) {
+      const cleaned = p
+        .replace(/(특별자치도|특별자치시|특별시|광역시|도|시|군|구)$/g, "")
+        .trim();
+      if (cleaned.length >= 2) tokens.add(cleaned);
+    }
+  }
+  return Array.from(tokens);
+}
+
+async function fetchActiveLandWarnings(regionTokens, authKey) {
+  const url = `https://apihub.kma.go.kr/api/typ01/url/wrn_now_data.php?fe=f&tm=&disp=1&help=0&authKey=${encodeURIComponent(authKey)}`;
+  const res = await fetch(url);
+  if (!res.ok) return [];
+
+  let items;
+  try {
+    items = await res.json();
+  } catch (_) {
+    return [];
+  }
+  if (!Array.isArray(items)) return [];
+
+  const matched = [];
+  for (const item of items) {
+    const regId = String(item.REG_ID || "").trim();
+    const wrn = String(item.WRN || "").trim();
+    const lvl = String(item.LVL || "").trim();
+    const regKo = String(item.REG_KO || "").trim();
+    const regUpKo = String(item.REG_UP_KO || "").trim();
+
+    if (!wrn || regId.startsWith("S") || wrn.includes("풍랑") || wrn.includes("해일")) continue;
+    if (lvl.includes("해제")) continue;
+
+    const areaText = `${regUpKo} ${regKo}`;
+    const isHit = regionTokens.some((t) => areaText.includes(t));
+    if (isHit) {
+      matched.push({
+        region: regKo || regUpKo,
+        type: wrn,
+        level: lvl,
+        effectiveAt: item.TM_EF || ""
+      });
+    }
+  }
+  return matched.slice(0, 3);
 }
 
 export default {
@@ -164,67 +321,116 @@ export default {
       return jsonResponse({ ok: false, error: "Query parameters lat and lon are required" }, 400);
     }
 
-    const station = findNearestStation(lat, lon);
+    const asosStation = findNearestAsosStation(lat, lon);
     const now = new Date();
     const start = new Date(now.getTime() - 72 * 3600 * 1000);
     const tm1 = formatKstParam(start);
     const tm2 = formatKstParam(now);
+    const kstNow = getKstParts(now);
 
-    const kmaUrl = `https://apihub.kma.go.kr/api/typ01/url/kma_sfctm3.php?tm1=${tm1}&tm2=${tm2}&stn=${station.stn}&help=0&authKey=${encodeURIComponent(env.KMA_API_KEY)}`;
+    const asosUrl = `https://apihub.kma.go.kr/api/typ01/url/kma_sfctm3.php?tm1=${tm1}&tm2=${tm2}&stn=${asosStation.stn}&help=0&authKey=${encodeURIComponent(env.KMA_API_KEY)}`;
 
-    const res = await fetch(kmaUrl);
-    if (!res.ok) {
-      return jsonResponse({ ok: false, error: `KMA API HTTP ${res.status}` }, 502);
+    const [asosRes, awsOutcome, normalOutcome] = await Promise.allSettled([
+      fetch(asosUrl),
+      fetchNearestValidAws(lat, lon, env.KMA_API_KEY),
+      fetchDailyNormalTemp(asosStation.stn, kstNow, env.KMA_API_KEY)
+    ]);
+
+    if (asosRes.status !== "fulfilled" || !asosRes.value.ok) {
+      const status = asosRes.status === "fulfilled" ? asosRes.value.status : 502;
+      return jsonResponse({ ok: false, error: `KMA ASOS HTTP ${status}` }, 502);
     }
 
-    const text = await res.text();
-    const rows = parseKmaAsosText(text);
+    const asosText = await asosRes.value.text();
+    const rows = parseKmaAsosText(asosText);
     if (rows.length === 0) {
       return jsonResponse({ ok: false, error: "No KMA ASOS observation rows returned" }, 502);
     }
 
+    const awsData = awsOutcome.status === "fulfilled" ? awsOutcome.value : null;
+    const normalTemp = normalOutcome.status === "fulfilled" ? normalOutcome.value : null;
+
+    const regionTokens = extractRegionTokens(
+      awsData?.station?.lawAddr || "",
+      awsData?.station?.name || asosStation.name
+    );
+    const warnings = await fetchActiveLandWarnings(regionTokens, env.KMA_API_KEY).catch(() => []);
+
     const latest = rows[rows.length - 1];
     const row3h = rows.length >= 4 ? rows[rows.length - 4] : rows[0];
     const row24h = rows.length >= 25 ? rows[rows.length - 25] : rows[0];
+    const last24Rows = rows.slice(-24);
 
     const latestPressure = latest.ps ?? latest.pa ?? 1015;
     const prev3hPressure = row3h.ps ?? row3h.pa ?? latestPressure;
     const pressureDiff3h = Math.round((latestPressure - prev3hPressure) * 10) / 10;
 
-    const airTemp = latest.ta ?? 15;
-    const prev24hTemp = row24h.ta ?? airTemp;
+    const validTemps72h = rows.map((r) => r.ta).filter((t) => t != null);
+    const avgTemp72h = validTemps72h.length
+      ? Math.round((validTemps72h.reduce((s, t) => s + t, 0) / validTemps72h.length) * 10) / 10
+      : null;
+
+    const validTemps24h = last24Rows.map((r) => r.ta).filter((t) => t != null);
+    const diurnalRange24h = validTemps24h.length >= 2
+      ? Math.round((Math.max(...validTemps24h) - Math.min(...validTemps24h)) * 10) / 10
+      : 0;
+
+    const airTemp = awsData?.obs?.ta ?? latest.ta ?? 15;
+    const prev24hTemp = row24h.ta ?? latest.ta ?? airTemp;
     const tempDiff24h = Math.round((airTemp - prev24hTemp) * 10) / 10;
 
-    const windSpeedMs = latest.ws ?? 1.5;
-    const windDirDeg = latest.wd != null ? (latest.wd * 10) % 360 : 225;
-    const precipitation = latest.rn ?? 0;
-    const precip72h = Math.round(rows.reduce((sum, r) => sum + (r.rn ?? 0), 0) * 10) / 10;
+    const windSpeedMs = awsData?.obs?.ws ?? latest.ws ?? 1.5;
+    const gustSpeedMs = awsData?.obs?.wss ?? null;
+    const windDirDeg =
+      awsData?.obs?.wd != null
+        ? Math.round(awsData.obs.wd) % 360
+        : latest.wd != null
+          ? (latest.wd * 10) % 360
+          : 225;
 
-    // 간단한 체감온도 근사 (풍속 반영)
+    const precipitation = awsData?.obs?.precip60m ?? latest.rn ?? 0;
+    const precip72h = Math.round(rows.reduce((sum, r) => sum + (r.rn ?? 0), 0) * 10) / 10;
+    const maxHourlyPrecip72h = Math.round(
+      rows.reduce((m, r) => Math.max(m, r.rn ?? 0), 0) * 10
+    ) / 10;
+
     const apparentTemp =
       airTemp <= 10 && windSpeedMs > 1.3
         ? Math.round((13.12 + 0.6215 * airTemp - 11.37 * (windSpeedMs * 3.6) ** 0.16 + 0.3965 * airTemp * (windSpeedMs * 3.6) ** 0.16) * 10) / 10
         : airTemp;
 
+    const normalDiff = normalTemp != null ? Math.round((airTemp - normalTemp) * 10) / 10 : null;
+    const sourceLabel = awsData
+      ? `기상청 AWS(${awsData.station.name}) · ASOS(${asosStation.name})`
+      : `기상청(${asosStation.name})`;
+
     return jsonResponse(
       {
         ok: true,
-        station,
-        observedAt: latest.tm,
+        station: asosStation,
+        awsStation: awsData ? awsData.station : null,
+        observedAt: awsData?.obs?.observedAt || latest.tm,
         airTemp,
         apparentTemp,
         windSpeedMs,
+        gustSpeedMs,
         windDirDeg,
         pressure: Math.round(latestPressure * 10) / 10,
         pressureDiff3h,
         tempDiff24h,
+        avgTemp72h,
+        diurnalRange24h,
         precipitation,
         precip72h,
+        maxHourlyPrecip72h,
+        normalTemp,
+        normalDiff,
+        warnings,
         weatherCode: mapToWmoCode(precipitation, latest.caTot, latest.ww),
-        sourceLabel: `기상청(${station.name})`
+        sourceLabel
       },
       200,
-      { "Cache-Control": "public, max-age=600" }
+      { "Cache-Control": "public, max-age=300" }
     );
   }
 };

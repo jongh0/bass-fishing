@@ -763,7 +763,8 @@ function renderWeatherBanner(w) {
   document.getElementById("mAirSub").textContent = `체감 ${w.apparentTemp}°C · ${w.weatherIcon} ${w.weatherText}`;
 
   document.getElementById("mWaterTemp").textContent = `약 ${w.estimatedWaterTemp}°C`;
-  document.getElementById("mWaterSub").textContent = `계절 열용량 보정 추정 수온`;
+  document.getElementById("mWaterSub").textContent =
+    w.avgTemp72h != null ? `72h 기온추세 반영 추정 수온` : `계절 열용량 보정 추정 수온`;
 
   // 실시간 수위 카드 업데이트
   const wlValEl = document.getElementById("mWaterLevel");
@@ -779,7 +780,8 @@ function renderWeatherBanner(w) {
   }
 
   document.getElementById("mWind").textContent = `${w.windSpeedMs} m/s`;
-  document.getElementById("mWindSub").textContent = `${w.windDir} · ${windLabels[w.windState]}`;
+  const gustTag = w.gustSpeedMs != null && w.gustSpeedMs >= 6.0 ? ` · 돌풍 ${w.gustSpeedMs}m/s` : "";
+  document.getElementById("mWindSub").textContent = `${w.windDir} · ${windLabels[w.windState]}${gustTag}`;
 
   document.getElementById("mPressure").textContent = `${w.pressure} hPa`;
   const diffSign = w.pressureDiff3h >= 0 ? `+${w.pressureDiff3h}` : `${w.pressureDiff3h}`;
@@ -797,9 +799,37 @@ function renderWeatherBanner(w) {
 
   const deepWeatherBox = document.getElementById("deepWeatherAnalysisBox");
   if (deepWeatherBox) {
+    const warningsHtml = (w.warnings || [])
+      .map(
+        (warn) => `
+        <div class="pattern-item" style="border-left-color:#ef4444; background:rgba(239,68,68,0.08);">
+          <div class="p-head">
+            <span>⚠️ 기상특보 발효 중 — ${warn.type}${warn.level}</span>
+            <span class="p-range">${warn.region}</span>
+          </div>
+          <div class="p-desc">워킹 출조 시 미끄러운 석축·제방과 급격한 기상 변화에 유의하세요.</div>
+        </div>`
+      )
+      .join("");
+
+    const shoreInsightsHtml = (w.shoreInsights || [])
+      .map(
+        (ins) => `
+        <div class="pattern-item" style="border-left-color:${ins.color};">
+          <div class="p-head">
+            <span>${ins.title}</span>
+            <span class="p-range">${ins.badge}</span>
+          </div>
+          <div class="p-desc">${ins.desc}</div>
+        </div>`
+      )
+      .join("");
+
     deepWeatherBox.innerHTML = `
       <div class="pattern-list">
         <div id="deepTacticSynthesisBox"></div>
+        ${warningsHtml}
+        ${shoreInsightsHtml}
         ${wl ? `
         <div class="pattern-item" style="border-left-color:${wl.trendBadgeColor};">
           <div class="p-head">
