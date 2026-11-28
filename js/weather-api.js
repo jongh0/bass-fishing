@@ -336,19 +336,40 @@ const WeatherEngine = {
       // ignore
     }
 
-    // 2. 브라우저 직접 호출 시도 (CORS 허용 환경일 경우 최신 10분 데이터 즉시 덮어쓰기)
-    try {
-      const directUrl = `https://rawris-am.ekr.or.kr/wrms/query/json?qid=rawris.wrms.gis.popup.view_info_reservoir&db_type=undefined&equip_no=${equipNo}`;
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 1800);
-      const resLive = await fetch(directUrl, { signal: ctrl.signal });
-      clearTimeout(timer);
-      if (resLive.ok) {
-        const arr = await resLive.json();
-        if (arr && arr[0] && arr[0].equip_name) raw = arr[0];
+    // 2. Cloudflare Worker 프록시를 통한 실시간 RAWRIS 수위 조회 (CORS 우회, 최신 10분 데이터 즉시 반영)
+    if (this.kmaProxyUrl) {
+      try {
+        const proxyUrl = `${this.kmaProxyUrl}/rawris?equip_no=${encodeURIComponent(equipNo)}`;
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 3500);
+        const resProxy = await fetch(proxyUrl, { signal: ctrl.signal });
+        clearTimeout(timer);
+        if (resProxy.ok) {
+          const json = await resProxy.json();
+          if (json?.ok && json.data?.equip_name) {
+            raw = json.data;
+          }
+        }
+      } catch (e) {
+        // 프록시 실패 시 아래 직접 호출 또는 0/1번 스냅샷 데이터 사용
       }
-    } catch (e) {
-      // CORS 제한 시 0/1번 스냅샷 데이터 사용
+    }
+
+    // 3. 브라우저 직접 호출 폴백 (CORS 허용 환경일 경우)
+    if (!raw) {
+      try {
+        const directUrl = `https://rawris-am.ekr.or.kr/wrms/query/json?qid=rawris.wrms.gis.popup.view_info_reservoir&db_type=undefined&equip_no=${equipNo}`;
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 1800);
+        const resLive = await fetch(directUrl, { signal: ctrl.signal });
+        clearTimeout(timer);
+        if (resLive.ok) {
+          const arr = await resLive.json();
+          if (arr && arr[0] && arr[0].equip_name) raw = arr[0];
+        }
+      } catch (e) {
+        // CORS 제한 시 0/1번 스냅샷 데이터 사용
+      }
     }
 
     if (!raw) return null;

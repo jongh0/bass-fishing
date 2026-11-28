@@ -304,17 +304,51 @@ async function fetchActiveLandWarnings(regionTokens, authKey) {
   return matched.slice(0, 3);
 }
 
+async function handleRawrisWaterLevel(equipNo) {
+  if (!/^\d{1,8}$/.test(String(equipNo || ""))) {
+    return jsonResponse({ ok: false, error: "Valid numeric equip_no is required" }, 400);
+  }
+  const targetUrl = `https://rawris-am.ekr.or.kr/wrms/query/json?qid=rawris.wrms.gis.popup.view_info_reservoir&db_type=undefined&equip_no=${equipNo}`;
+  try {
+    const res = await fetch(targetUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+      },
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!res.ok) {
+      return jsonResponse({ ok: false, error: `RAWRIS HTTP ${res.status}` }, 502);
+    }
+    const rows = await res.json();
+    const row = Array.isArray(rows) && rows[0] ? rows[0] : null;
+    if (!row || !row.equip_name) {
+      return jsonResponse({ ok: false, error: "No RAWRIS reservoir data returned" }, 404);
+    }
+    return jsonResponse(
+      { ok: true, data: row },
+      200,
+      { "Cache-Control": "public, max-age=300" }
+    );
+  } catch (err) {
+    return jsonResponse({ ok: false, error: `RAWRIS fetch failed: ${err.message}` }, 502);
+  }
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
+    const url = new URL(request.url);
+    if (url.pathname === "/rawris" || url.searchParams.has("equip_no")) {
+      return handleRawrisWaterLevel(url.searchParams.get("equip_no"));
+    }
+
     if (!env.KMA_API_KEY) {
       return jsonResponse({ ok: false, error: "KMA_API_KEY secret is not configured" }, 500);
     }
 
-    const url = new URL(request.url);
     const lat = parseFloat(url.searchParams.get("lat"));
     const lon = parseFloat(url.searchParams.get("lon"));
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
